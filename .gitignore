@@ -1,0 +1,31 @@
+# Build artifacts
+**/bin/
+**/obj/
+
+# User/IDE files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.swp
+*.DS_Store
+
+# Logs and runtime output
+**/logs/
+*.log
+
+# Local secrets and machine-specific config
+**/appsettings.Development.json
+.env
+.env.*
+
+# Test/coverage outputs
+TestResults/
+coverage/
+*.coverage
+*.trx
+
+# NuGet
+*.nupkg
+*.snupkg

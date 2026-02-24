@@ -1,0 +1,288 @@
+@page "/"
+@rendermode InteractiveServer
+@using SafeHire.Core.Models
+@using SafeHire.Core.Services
+@using SafeHire.Core.State
+@inject IAuditOrchestrator AuditOrchestrator
+@inject IReportService ReportService
+@inject ThoughtStream ThoughtStream
+@inject IJSRuntime JS
+@inject ILogger<Home> Logger
+@implements IDisposable
+
+<PageTitle>SafeHire Auditor</PageTitle>
+
+<div class="safehire-shell">
+    <section class="hero">
+        <h1>SafeHire Private Agentic Auditor</h1>
+        <p>Upload 1-10 resumes and one job description. The system masks PII before intelligence starts.</p>
+    </section>
+
+    <section class="controls">
+        <div class="input-card">
+            <label>Candidate Resumes (PDF/DOCX/TXT)</label>
+            <InputFile OnChange="OnCandidatesChanged" multiple accept=".pdf,.docx,.txt" />
+            <small>@(candidateFiles.Count == 0 ? "No files selected" : $"{candidateFiles.Count} selected")</small>
+        </div>
+
+        <div class="input-card">
+            <label>Job Description</label>
+            <InputFile OnChange="OnJobDescriptionChanged" accept=".pdf,.docx,.txt" />
+            <small>@(jobDescriptionFile is null ? "No file selected" : jobDescriptionFile.Name)</small>
+        </div>
+
+        <div class="button-row">
+            <button class="btn-primary" @onclick="RunAuditAsync" disabled="@isRunning">@((isRunning) ? "Auditing..." : "Run Private Audit")</button>
+            <button class="btn-secondary" @onclick="ExportReportAsync" disabled="@(result is null)">Export PDF Report</button>
+        </div>
+
+        @if (!string.IsNullOrWhiteSpace(error))
+        {
+            <p class="error">@error</p>
+        }
+    </section>
+    
+    @if (isRunning)
+    {
+        <section class="loading-card">
+            <div class="spinner" aria-label="Loading"></div>
+            <p>Audit in progress. Processing resumes, proof points, and scoring...</p>
+        </section>
+    }
+
+    <section class="grid-wrap">
+        <article class="rank-card">
+            <h2>Candidate Ranking</h2>
+            @if (result is null)
+            {
+                <p>Run an audit to populate scores.</p>
+            }
+            else
+            {
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Alias</th>
+                            <th>Resume</th>
+                            <th>Weighted Score</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                    @foreach (var row in result.Candidates)
+                    {
+                        <tr>
+                            <td>@row.CandidateAlias</td>
+                            <td>@row.OriginalFileName</td>
+                            <td>@row.WeightedScore</td>
+                        </tr>
+                    }
+                    </tbody>
+                </table>
+            }
+        </article>
+
+        <article class="thought-card">
+            <h2>Streaming Thought Log</h2>
+            <div class="thought-log">
+                @foreach (var thought in ThoughtStream.Thoughts)
+                {
+                    <p>@thought</p>
+                }
+            </div>
+        </article>
+    </section>
+
+    @if (result is not null)
+    {
+        <section class="audit-paths">
+            <h2>Audit Paths</h2>
+            @foreach (var candidate in result.Candidates)
+            {
+                <div class="candidate-path">
+                    <h3>@candidate.CandidateAlias</h3>
+                    @foreach (var finding in candidate.Findings)
+                    {
+                        <details>
+                            <summary>@finding.ProofPoint | Score: @finding.Score</summary>
+                            <p>@finding.Reasoning</p>
+                            <p><strong>Scoring Source:</strong> @finding.ScoringSource</p>
+                            @if (!string.IsNullOrWhiteSpace(finding.LlmModel))
+                            {
+                                <p><strong>LLM Model:</strong> @finding.LlmModel</p>
+                            }
+                            <ul>
+                                @foreach (var step in finding.AuditPath)
+                                {
+                                    <li>@step</li>
+                                }
+                            </ul>
+                            @if (!string.IsNullOrWhiteSpace(finding.EvidenceSnippet))
+                            {
+                                <pre>@finding.EvidenceSnippet</pre>
+                            }
+                            @if (!string.IsNullOrWhiteSpace(finding.LlmRequestPayload))
+                            {
+                                <p><strong>LLM Request Payload</strong></p>
+                                <pre class="llm-block">@finding.LlmRequestPayload</pre>
+                            }
+                            @if (!string.IsNullOrWhiteSpace(finding.LlmResponseRaw))
+                            {
+                                <p><strong>LLM Response</strong></p>
+                                <pre class="llm-block">@finding.LlmResponseRaw</pre>
+                            }
+                        </details>
+                    }
+                </div>
+            }
+        </section>
+    }
+</div>
+
+@code {
+    private const long MaxFileSize = 25 * 1024 * 1024;
+
+    private readonly List<IBrowserFile> candidateFiles = [];
+    private IBrowserFile? jobDescriptionFile;
+    private BatchAuditResult? result;
+    private bool isRunning;
+    private string? error;
+
+    protected override void OnInitialized()
+    {
+        ThoughtStream.Changed += OnThoughtChanged;
+    }
+
+    private void OnCandidatesChanged(InputFileChangeEventArgs args)
+    {
+        error = null;
+        candidateFiles.Clear();
+        candidateFiles.AddRange(args.GetMultipleFiles(10).Where(f => f.Size <= MaxFileSize));
+        var oversized = args.GetMultipleFiles(10).Where(f => f.Size > MaxFileSize).Select(f => $"{f.Name} ({f.Size} bytes)").ToList();
+        if (oversized.Count > 0)
+        {
+            error = $"Some files exceed the max size ({MaxFileSize} bytes): {string.Join(", ", oversized)}";
+            Logger.LogWarning("Oversized candidate files rejected: {Files}", string.Join("; ", oversized));
+        }
+        Logger.LogInformation("Candidate files selected: {Count}", candidateFiles.Count);
+    }
+
+    private void OnJobDescriptionChanged(InputFileChangeEventArgs args)
+    {
+        error = null;
+        if (args.File.Size > MaxFileSize)
+        {
+            jobDescriptionFile = null;
+            error = $"Job description exceeds max size ({MaxFileSize} bytes): {args.File.Size} bytes.";
+            Logger.LogWarning("Oversized JD rejected: {FileName} ({Size} bytes)", args.File.Name, args.File.Size);
+            return;
+        }
+
+        jobDescriptionFile = args.File;
+        Logger.LogInformation("Job description selected: {FileName}, {Size} bytes", jobDescriptionFile.Name, jobDescriptionFile.Size);
+    }
+
+    private async Task RunAuditAsync()
+    {
+        Logger.LogInformation("Run audit clicked.");
+        error = null;
+
+        if (candidateFiles.Count is < 1 or > 10)
+        {
+            error = "Select between 1 and 10 candidate resumes.";
+            Logger.LogWarning("Validation failed: candidate file count is {Count}", candidateFiles.Count);
+            return;
+        }
+
+        if (jobDescriptionFile is null)
+        {
+            error = "Select a job description file.";
+            Logger.LogWarning("Validation failed: no job description selected.");
+            return;
+        }
+
+        isRunning = true;
+        result = null;
+        ThoughtStream.Clear();
+        StateHasChanged();
+
+        try
+        {
+            Logger.LogInformation("Starting batch audit for {Count} candidates.", candidateFiles.Count);
+            var request = new BatchAuditRequest
+            {
+                CandidateDocuments = await ReadFilesAsync(candidateFiles),
+                JobDescription = await ReadFileAsync(jobDescriptionFile)
+            };
+
+            result = await AuditOrchestrator.RunBatchAuditAsync(request);
+            Logger.LogInformation("Batch audit completed. Results: {Count}", result.Candidates.Count);
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            Logger.LogError(ex, "Batch audit failed.");
+        }
+        finally
+        {
+            isRunning = false;
+            StateHasChanged();
+        }
+    }
+
+    private async Task ExportReportAsync()
+    {
+        if (result is null)
+        {
+            return;
+        }
+
+        var bytes = await ReportService.GenerateBatchReportAsync(result);
+        var base64 = Convert.ToBase64String(bytes);
+        await JS.InvokeVoidAsync("safeHireDownload", "safehire-audit-report.pdf", base64);
+        Logger.LogInformation("PDF report exported.");
+    }
+
+    private async Task<List<InputDocument>> ReadFilesAsync(IEnumerable<IBrowserFile> files)
+    {
+        var docs = new List<InputDocument>();
+        foreach (var file in files)
+        {
+            docs.Add(await ReadFileAsync(file));
+        }
+
+        return docs;
+    }
+
+    private async Task<InputDocument> ReadFileAsync(IBrowserFile file)
+    {
+        Logger.LogInformation("Reading file {FileName} ({Size} bytes).", file.Name, file.Size);
+        try
+        {
+            await using var stream = file.OpenReadStream(MaxFileSize);
+            using var memory = new MemoryStream();
+            await stream.CopyToAsync(memory);
+
+            Logger.LogInformation("Read file {FileName} complete. {Bytes} bytes loaded.", file.Name, memory.Length);
+            return new InputDocument
+            {
+                FileName = file.Name,
+                Content = memory.ToArray()
+            };
+        }
+        catch (IOException ex)
+        {
+            Logger.LogError(ex, "Failed reading file {FileName}.", file.Name);
+            throw new InvalidOperationException($"Failed to read {file.Name}. Max allowed file size is {MaxFileSize} bytes.");
+        }
+    }
+
+    private void OnThoughtChanged()
+    {
+        InvokeAsync(StateHasChanged);
+    }
+
+    public void Dispose()
+    {
+        ThoughtStream.Changed -= OnThoughtChanged;
+    }
+}
